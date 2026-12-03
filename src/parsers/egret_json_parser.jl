@@ -512,6 +512,7 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
         eia_mapping = get(comp_fields, "eia", nothing)
 
         comp_ext = Dict{String, Any}()
+        comp_ext["model_type"] = string(get(comp_fields, "model_type", ""))
         if (eia_mapping !== nothing && eia_mapping isa AbstractDict)
             if (haskey(eia_mapping, "data_type") && (eia_mapping["data_type"] == "multiple_eia"))
                 comp_ext["plant_id"] = get.(eia_mapping["values"], "plantid", 99999)
