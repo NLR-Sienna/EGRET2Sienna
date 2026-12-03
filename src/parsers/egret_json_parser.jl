@@ -94,23 +94,20 @@ function _load_max(load_dict::Vector{Any}, key::String)
     return sum
 end
 
-# Return the time-series values vector from a p_load field.
-# Scalar loads are broadcast to a constant vector of length n_timesteps.
-function _fill_monthly_timeseries(p_max_raw::AbstractDict; num_ts = nothing)
-    num_ts = isnothing(num_ts) ? 8760 : num_ts
-    monthly_vals = Float64.(get(p_max_raw, "values", [0.0]))
-    if length(monthly_vals) == 12
-        # Repeat the 12 monthly values to create an hourly time series (8760 hours in a non-leap year)
-        if num_ts != 8760
-            @warn "Expected num_ts to be 8760 for hourly data, but got $num_ts. Adjusting repeat factor accordingly."
-            return vcat(repeat(monthly_vals, inner=Int(8760/12)),fill(monthly_vals[12], num_ts-8760))
-        else
-            @info "Repeating 12 monthly values to create a time series of length $num_ts."
-            return repeat(monthly_vals, inner=Int(8760/12))
-        end
+function _fill_monthly_timeseries(p_max_raw::AbstractDict, timestamps::AbstractVector)
+    monthly_vals = Float64.(get(p_max_raw, "values", Float64[]))
+    dts = _to_datetime.(timestamps)
+    ym_pairs = unique((Dates.year(dt), Dates.month(dt)) for dt in dts)
+
+    if length(monthly_vals) == length(ym_pairs)
+        ym_to_val = Dict(ym => val for (ym, val) in zip(ym_pairs, monthly_vals))
+        return [ym_to_val[(Dates.year(dt), Dates.month(dt))] for dt in dts]
+    elseif length(monthly_vals) == 12
+        # Climatological 12-month profile repeated across all weather years in `timestamps`
+        return [monthly_vals[Dates.month(dt)] for dt in dts]
     else
-        @warn "Expected 12 monthly values for p_max but got $(length(monthly_vals)). Returning zero time series."
-        return zeros(Float64, num_ts)
+        @warn "Expected $(length(ym_pairs)) (or 12) monthly values for p_max but got $(length(monthly_vals)). Returning zero time series."
+        return zeros(Float64, length(timestamps))
     end
 end
 
@@ -363,7 +360,7 @@ end
 function _parse_generators(components::DICT, bus_name_to_id::Dict,
                             area_bus_mapping::Dict, zone_bus_mapping::Dict,
                             base_MVA::Float64; ds_uid = nothing,
-                            ds_values = nothing, num_ts = nothing) where {DICT <: AbstractDict}
+                            ds_values = nothing, ts::AbstractVector) where {DICT <: AbstractDict}
 
     # ── Ensure unit_type is present ──────────────────────────────────────────────
     if !all(haskey.(values(components), "unit_type"))
@@ -388,7 +385,7 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
     end
 
     gen_ts_flag = false
-
+    num_ts = length(ts)  
     generators = map(collect(pairs(components))) do (gen_name, comp_fields)
         # ── p_max / p_min ────────────────────────────────────────────────────────
         p_max_raw = get(comp_fields, "p_max", 0.0)
@@ -432,9 +429,12 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
                 # Handle monthly or other time-varying p_max
                 p_max_vals = Float64.(raw_vals)
                 p_max_mw   = maximum(p_max_vals)
-                if length(p_max_vals) == 12 
-                    @info "Generator \"$gen_name\" has time-varying p_max values but no time_series_uid. Building time series data for this generator using persistent values."
-                    p_max_ts = Dict("values" => _fill_monthly_timeseries(p_max_raw, num_ts = num_ts))  # build a 8760-length time series by repeating the 12 monthly values
+
+                model_type = string(get(comp_fields, "model_type", ""))
+                n_vals = length(p_max_vals)
+                if n_vals > 0 && n_vals < length(timestamps) && n_vals % 12 == 0 && model_type == "HY"
+                    @info "Generator \"$gen_name\" has monthly p_max values (len=$n_vals) with no time_series_uid. Expanding across timestamps."
+                    p_max_ts = Dict("values" => _fill_monthly_timeseries(p_max_raw, timestamps))
                 else
                     @warn "Generator \"$gen_name\" has time-varying p_max values but no time_series_uid. However, there are $(length(p_max_vals)) values which doesn't match expected 12 for monthly data. Building time series data for this generator using persistent values."
                     p_max_ts   = p_max_raw  # keep raw for time series attachment
@@ -689,7 +689,7 @@ function parse_egretjson(EGRET_json_DA::DICT;
 
     @info "Parsing generators in EGRET JSON..."
     generators, gen_ts_flag = _parse_generators(
-        elements["generator"], bus_to_id, area_bus_mapping, zone_bus_mapping, base_MVA, ds_uid = ds_uid, ds_values = ds_values, num_ts = length(timestamps_DA))
+        elements["generator"], bus_to_id, area_bus_mapping, zone_bus_mapping, base_MVA, ds_uid = ds_uid, ds_values = ds_values, ts = timestamps_DA)
 
     storages = _parse_storages(
             elements["storage"], bus_to_id, area_bus_mapping, zone_bus_mapping, base_MVA)
