@@ -64,7 +64,7 @@ function _gen_psy_type(gen)::String
            gt in ("renewable", "solar", "wind", "pv")
         return mt == "RTPV" || ut == "RTPV" ? "RenewableNonDispatch" : "RenewableDispatch"
     elseif fu == "STORAGE" || mt in ("STORAGE", "BATTERY")
-        return "EnergyReservoirStorage"
+        return 
     else
         return "ThermalStandard"
     end
@@ -504,7 +504,7 @@ function _build_reserves!(sys::PSY.System, system_dict::AbstractDict,
 end
 
 #####################################################################################
-# Attach generator time series (max_active_power for HYDRO/PV/RTPV/WIND)
+# Attach generator time series (max_active_power for HYDRO/PV/RTPV/WIND/THERMAL)
 #####################################################################################
 function _attach_gen_timeseries!(sys::PSY.System, generators,
                                   timestamps::Vector{Dates.DateTime})
@@ -532,6 +532,42 @@ function _attach_gen_timeseries!(sys::PSY.System, generators,
             scale == 0.0 && continue   # all-zero time series — skip
             PSY.set_max_active_power!(component, scale / PSY.get_base_power(sys))
         end
+
+        normalized = vals ./ scale
+        ta = TimeSeries.TimeArray(ts_stamps, normalized)
+        ts = PSY.SingleTimeSeries(
+            name = "max_active_power",
+            data = ta,
+            scaling_factor_multiplier = PSY.get_max_active_power,
+        )
+        PSY.add_time_series!(sys, component, ts)
+    end
+end
+
+#####################################################################################
+# Attach storage time series (max_active_power for HYDRO/PV/RTPV/WIND/THERMAL)
+#####################################################################################
+function _attach_stor_timeseries!(sys::PSY.System, storages,
+                                  timestamps::Vector{Dates.DateTime})
+    for gen in storages
+        gen.p_max_ts === nothing && continue
+        psy_type = _gen_psy_type(gen)
+        psy_type == "EnergyReservoirStorage" || continue
+
+        component = PSY.get_component(PSY.Storage, sys, gen.name)
+        isnothing(component) && continue
+
+        raw_vals = Float64.(get(gen.p_max_ts, "values", Float64[]))
+        isempty(raw_vals) && continue
+
+        n = min(length(raw_vals), length(timestamps))
+        vals = raw_vals[1:n]
+        ts_stamps = timestamps[1:n]
+
+        # Use the component's max_active_power * base_power as the normalizer.
+        # If it is zero (e.g. p_max_mw was 0 for a time-varying generator),
+        # fall back to the maximum value in the time series itself.
+        scale = getfield(PSY.get_input_active_power_limits(component),:max) * PSY.get_base_power(sys)
 
         normalized = vals ./ scale
         ta = TimeSeries.TimeArray(ts_stamps, normalized)
@@ -684,6 +720,10 @@ function build_psy_system(data;
     # Attach time series
     if data.gen_ts_flag && !isnothing(timestamps) && !isempty(timestamps)
         _attach_gen_timeseries!(sys, data.generators, timestamps)
+    end
+
+    if data.stor_ts_flag && !isnothing(timestamps) && !isempty(timestamps)
+        _attach_stor_timeseries!(sys, data.storages, timestamps)
     end
 
     if !isnothing(timestamps) && !isempty(timestamps) && !isnothing(loads)

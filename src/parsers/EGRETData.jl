@@ -8,6 +8,7 @@ mutable struct EGRETData
     rt_flag::Bool
     load_ts_flag::Bool
     gen_ts_flag::Bool
+    stor_ts_flag::Bool
 
     # Infrastructure/Network (Assuming these are DataFrames or Dicts)
     buses::Any
@@ -35,14 +36,14 @@ mutable struct EGRETData
 
     # Inner Constructor to set defaults
     function EGRETData(;
-        base_MVA, rt_flag=false, load_ts_flag=false, gen_ts_flag=false,
+        base_MVA, rt_flag=false, load_ts_flag=false, gen_ts_flag=false, stor_ts_flag = false,
         buses, branches, generators, storages, area_bus_mapping, zone_bus_mapping,
         system_DA, loads_DA, gen_elements_DA, stor_elements_DA, areas_DA, timestamps_DA,
         system_RT=nothing, loads_RT=nothing, gen_elements_RT=nothing, stor_elements_RT=nothing,
         areas_RT=nothing, timestamps_RT=nothing # RT fields start as nothing
     )
         new(
-            base_MVA, rt_flag, load_ts_flag, gen_ts_flag,
+            base_MVA, rt_flag, load_ts_flag, gen_ts_flag, stor_ts_flag,
             buses, branches, generators, storages, area_bus_mapping, zone_bus_mapping,
             system_DA, loads_DA, gen_elements_DA, stor_elements_DA, areas_DA, timestamps_DA,
             system_RT, loads_RT, gen_elements_RT, stor_elements_RT, areas_RT, timestamps_RT 

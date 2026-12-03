@@ -893,6 +893,7 @@ end
 #####################################################################################
 # Parse EGRET Storage elements → Vector of NamedTuples
 #####################################################################################
+#=
 function _parse_storages(components::DICT, bus_name_to_id::Dict,
     area_bus_mapping::Dict, zone_bus_mapping::Dict,
     base_MVA::Float64) where {DICT <: AbstractDict}
@@ -973,7 +974,131 @@ function _parse_storages(components::DICT, bus_name_to_id::Dict,
     @info "Successfully parsed storages in the JSON."
     return storages
 end
+=#
+function _parse_storages(components::DICT, bus_name_to_id::Dict,
+    area_bus_mapping::Dict, zone_bus_mapping::Dict,
+    base_MVA::Float64; ts::AbstractVector) where {DICT <: AbstractDict}
 
+    _scalar_float(val, default::Float64; agg = maximum) =
+        val isa AbstractDict ? (isempty(get(val, "values", [])) ? default : Float64(agg(val["values"]))) : Float64(val)
+    
+    stor_ts_flag = false
+    num_ts  = length(ts)
+    ts_keys = ("timestamps", "times", "time_keys", "dt")
+
+    storages = map(collect(pairs(components))) do (stor_name, comp_fields)
+        # ── Parse max_discharge_rate (scalar Float64 or inline time series) ──────
+        max_dis_raw = get(comp_fields, "max_discharge_rate", 0.0)
+        max_dis_mw  = 0.0
+        p_max_ts    = nothing
+
+        if max_dis_raw isa AbstractDict
+            raw_vals = get(max_dis_raw, "values", nothing)
+            if !isnothing(raw_vals) && !isempty(raw_vals)
+                dis_vals = Float64.(raw_vals)
+                max_dis_mw = haskey(max_dis_raw, "reference_value") && !isnothing(max_dis_raw["reference_value"]) ?
+                    max(Float64(max_dis_raw["reference_value"]), maximum(dis_vals)) :
+                    maximum(dis_vals)
+                n_vals = length(dis_vals)
+                has_explicit_ts = any(k -> haskey(max_dis_raw, k) && !isnothing(max_dis_raw[k]), ts_keys)
+
+                if n_vals == num_ts
+                    p_max_ts = Dict("values" => dis_vals)
+                elseif has_explicit_ts
+                    @info "Storage \"$stor_name\" has persistent/timestamped max_discharge_rate values (len=$n_vals). Expanding across timestamps."
+                    p_max_ts = Dict("values" => _fill_timestamped_timeseries(max_dis_raw, ts; default_val = max_dis_mw))
+                elseif n_vals > 0 && n_vals < num_ts && n_vals % 12 == 0
+                    @info "Storage \"$stor_name\" has monthly max_discharge_rate values (len=$n_vals). Expanding across timestamps."
+                    p_max_ts = Dict("values" => _fill_monthly_timeseries(max_dis_raw, ts))
+                else
+                    @warn "Storage \"$stor_name\" has $(n_vals) max_discharge_rate values without matching timestamps. Keeping raw dict."
+                    p_max_ts = max_dis_raw
+                end
+            else
+                sf  = get(max_dis_raw, "scale_factor", nothing)
+                ref = get(max_dis_raw, "reference_value", nothing)
+                max_dis_mw = !isnothing(sf) ? Float64(sf) : (!isnothing(ref) ? Float64(ref) : 0.0)
+            end
+        else
+            max_dis_mw = Float64(something(max_dis_raw, 0.0))
+        end
+
+        stor_ts_flag |= !isnothing(p_max_ts)
+
+        # ── bus, area, zone ──────────────────────────────────────────────────────
+        bus_raw  = get(comp_fields, "bus", nothing)
+        bus_name = _resolve_bus(bus_raw)
+
+        area_name = let a = get(comp_fields, "area", nothing)
+            if !isnothing(a)
+                string(a)
+            else
+                found = nothing
+                if !isnothing(bus_name)
+                    for (area, buses) in area_bus_mapping
+                        if bus_name in buses; found = area; break; end
+                    end
+                end
+                found
+            end
+        end
+
+        zone_name = let z = get(comp_fields, "zone", nothing)
+            if !isnothing(z)
+                string(z)
+            else
+                found = nothing
+                if !isnothing(bus_name)
+                    for (zone, buses) in zone_bus_mapping
+                        if bus_name in buses; found = zone; break; end
+                    end
+                end
+                found
+            end
+        end
+
+        # ── EIA Mapping ──────────────────────────────────────────────────────
+        eia_mapping = get(comp_fields, "eia", nothing)
+
+        comp_ext = Dict{String, Any}()
+        if (eia_mapping !== nothing && eia_mapping isa AbstractDict)
+            if (haskey(eia_mapping, "data_type") && (eia_mapping["data_type"] == "multiple_eia"))
+                comp_ext["plant_id"] = get.(eia_mapping["values"], "plantid", 99999)
+                comp_ext["gen_id"] = get.(eia_mapping["values"], "genid", "None")
+            else
+                comp_ext["plant_id"] = Int(get(eia_mapping, "plantid", 99999))
+                comp_ext["gen_id"] = get(eia_mapping, "genid", "None")
+            end
+        end
+
+        raw_in_service = get(comp_fields, "in_service", true)
+        in_service_val = raw_in_service isa AbstractDict ? !isempty(get(raw_in_service, "values", [])) : Bool(raw_in_service)
+
+        (
+            name                 = stor_name,
+            bus_name             = bus_name,
+            model_type           = string(get(comp_fields, "model_type", "BA")),
+            max_discharge_mw     = max_dis_mw,
+            min_discharge_mw     = _scalar_float(get(comp_fields, "min_discharge_rate", 0.0), 0.0; agg = minimum),
+            max_charge_mw        = _scalar_float(get(comp_fields, "max_charge_rate", 0.0), 0.0; agg = maximum),
+            min_charge_mw        = _scalar_float(get(comp_fields, "min_charge_rate", 0.0), 0.0; agg = minimum),
+            energy_cap           = _scalar_float(get(comp_fields, "energy_capacity", 0.0), 0.0; agg = maximum),
+            initial_SoC          = _scalar_float(get(comp_fields, "initial_state_of_charge", 0.0), 0.0; agg = first),
+            min_SoC              = _scalar_float(get(comp_fields, "minimum_state_of_charge", 0.0), 0.0; agg = minimum),
+            charge_efficiency    = _scalar_float(get(comp_fields, "charge_efficiency", 1.0), 1.0; agg = first),
+            discharge_efficiency = _scalar_float(get(comp_fields, "discharge_efficiency", 1.0), 1.0; agg = first),
+            p_max_ts             = p_max_ts,
+            id                   = string(get(comp_fields, "model_type", "")),
+            mbase_mva            = _scalar_float(get(comp_fields, "mbase", base_MVA), Float64(base_MVA); agg = first),
+            in_service           = in_service_val,
+            area_name            = area_name,
+            zone_name            = zone_name,
+            comp_ext             = comp_ext
+        )
+    end
+    @info "Successfully parsed storages in the JSON."
+    return storages, stor_ts_flag
+end
 #####################################################################################
 # Select the areas argument for time_series_processing
 #####################################################################################
@@ -1015,8 +1140,8 @@ function parse_egretjson(EGRET_json_DA::DICT;
     generators, gen_ts_flag = _parse_generators(
         elements["generator"], bus_to_id, area_bus_mapping, zone_bus_mapping, base_MVA, ds_uid = ds_uid, ds_values = ds_values, ts = timestamps_DA)
 
-    storages = _parse_storages(
-            elements["storage"], bus_to_id, area_bus_mapping, zone_bus_mapping, base_MVA)
+    storages,stor_ts_flag = _parse_storages(
+            elements["storage"], bus_to_id, area_bus_mapping, zone_bus_mapping, base_MVA, ts = timestamps_DA)
 
     areas_DA      = _areas_da(EGRET_json_DA, area_bus_mapping)
 
@@ -1048,6 +1173,7 @@ function parse_egretjson(EGRET_json_DA::DICT;
         timestamps_RT    = nothing,
         load_ts_flag     = load_ts_flag,
         gen_ts_flag      = gen_ts_flag,
+        stor_ts_flag     = stor_ts_flag,
     )
 end
 
