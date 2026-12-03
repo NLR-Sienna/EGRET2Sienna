@@ -94,6 +94,18 @@ function _load_max(load_dict::Vector{Any}, key::String)
     return sum
 end
 
+_to_datetime(ts::Dates.AbstractDateTime) = ts
+
+function _to_datetime(ts::Real)
+    # Handle both seconds (10-digit, ~1e9) and milliseconds (13-digit, ~1e12) just in case
+    secs = abs(ts) > 1e11 ? ts / 1000.0 : Float64(ts)
+    return Dates.unix2datetime(secs)
+end
+
+"""
+Expand a 12-month (climatological) or 12N-month (multi-year) EGRET time-series dict
+onto `ts` using exact calendar `(year, month)` matching.
+"""
 function _fill_monthly_timeseries(p_max_raw::AbstractDict, timestamps::AbstractVector)
     monthly_vals = Float64.(get(p_max_raw, "values", Float64[]))
     dts = _to_datetime.(timestamps)
@@ -109,6 +121,54 @@ function _fill_monthly_timeseries(p_max_raw::AbstractDict, timestamps::AbstractV
         @warn "Expected $(length(ym_pairs)) (or 12) monthly values for p_max but got $(length(monthly_vals)). Returning zero time series."
         return zeros(Float64, length(timestamps))
     end
+end
+
+"""
+Expand a timestamped piecewise-constant (zero-order hold) or monthly EGRET time-series dict
+onto `ts`.
+"""
+function _fill_timestamped_timeseries(
+    ts_dict::AbstractDict,
+    ts::AbstractVector;
+    default_val::Float64 = 0.0,
+    pre_first_default::Bool = false
+)
+    vals = Float64.(get(ts_dict, "values", Float64[]))
+    raw_times = get(ts_dict, "times", get(ts_dict, "time_keys", nothing))
+
+    isempty(vals) && return fill(default_val, length(ts))
+    length(vals) == length(ts) && return vals
+
+    # Piecewise-constant step interpolation when explicit breakpoint timestamps are provided
+    if !isnothing(raw_times) && length(raw_times) == length(vals)
+        dts = _to_datetime.(ts)
+        bp_dts = _to_datetime.(raw_times)
+
+        if !issorted(bp_dts)
+            perm = sortperm(bp_dts)
+            bp_dts = bp_dts[perm]
+            vals = vals[perm]
+        end
+
+        out = Vector{Float64}(undef, length(dts))
+        for (i, dt) in enumerate(dts)
+            idx = searchsortedlast(bp_dts, dt)
+            if idx == 0
+                out[i] = pre_first_default ? default_val : vals[1]
+            else
+                out[i] = vals[idx]
+            end
+        end
+        return out
+    end
+
+    # Monthly values without explicit timestamps (e.g., 12 or 12N seasonal profiles)
+    if length(vals) % 12 == 0 && length(vals) < length(ts)
+        return _fill_monthly_timeseries(ts_dict, ts)
+    end
+
+    @warn "Could not align time series of length $(length(vals)) to $(length(ts)) timestamps. Returning constant $(maximum(vals))."
+    return fill(maximum(vals), length(ts))
 end
 
 isjson(path::String) = endswith(path, ".json") || endswith(path, ".json.gz")
@@ -357,6 +417,7 @@ end
 #####################################################################################
 # Parse EGRET Generator elements → Vector of NamedTuples
 #####################################################################################
+#=
 function _parse_generators(components::DICT, bus_name_to_id::Dict,
                             area_bus_mapping::Dict, zone_bus_mapping::Dict,
                             base_MVA::Float64; ds_uid = nothing,
@@ -570,7 +631,254 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
     @info "Successfully parsed generators in the JSON."
     return generators, gen_ts_flag
 end
+=#
+function _parse_generators(components::DICT, bus_name_to_id::Dict,
+    area_bus_mapping::Dict, zone_bus_mapping::Dict,
+    base_MVA::Float64; ds_uid = nothing,
+    ds_values = nothing, ts::AbstractVector) where {DICT <: AbstractDict}
 
+    # ── Ensure unit_type is present ──────────────────────────────────────────────
+    if !all(haskey.(values(components), "unit_type"))
+        for (comp_name, comp_fields) in components
+            fuel = get(comp_fields, "fuel", nothing)
+            if fuel !== nothing
+                comp_fields["unit_type"] = _resolve_fuel!(fuel_pm_mapping, string(fuel), "THERMAL")
+            end
+        end
+    end
+
+    # ── Normalize fuel / unit_type strings ───────────────────────────────────────
+    for (comp_name, comp_fields) in components
+        fuel = get(comp_fields, "fuel", nothing)
+        if fuel !== nothing
+            comp_fields["fuel"] = _resolve_fuel!(fuel_mapping, string(fuel), string(fuel))
+        end
+        if !haskey(comp_fields, "unit_type")
+            raw_fuel = string(get(comp_fields, "fuel", "THERMAL"))
+            comp_fields["unit_type"] = _resolve_fuel!(fuel_pm_mapping, raw_fuel, "THERMAL")
+        end
+    end
+
+    gen_ts_flag = false
+    num_ts = length(ts)
+    available_uids = isnothing(ds_uid) ? nothing : ds_uid[:]
+
+    generators = map(collect(pairs(components))) do (gen_name, comp_fields)
+        model_type = string(get(comp_fields, "model_type", ""))
+
+        # ── 1. Parse in_service (scalar Bool or time series) ─────────────────────
+        raw_in_service = get(comp_fields, "in_service", true)
+        in_service_ts  = nothing
+
+        if raw_in_service isa AbstractDict
+            raw_ins_vals = get(raw_in_service, "values", nothing)
+            if !isnothing(raw_ins_vals) && !isempty(raw_ins_vals)
+                ins_dict_num = Dict{String, Any}(
+                    "values" => Float64.(Bool.(raw_ins_vals))
+                )
+                for tk in ("times", "time_keys")
+                    haskey(raw_in_service, tk) && (ins_dict_num[tk] = raw_in_service[tk])
+                end
+                in_service_ts  = _fill_timestamped_timeseries(ins_dict_num, ts; default_val = 1.0)
+                in_service_val = any(!iszero, in_service_ts)
+            else
+                in_service_val = false
+            end
+        else
+            in_service_val = Bool(raw_in_service)
+        end
+
+        # ── 2. Parse p_max (scalar Float64, HDF5 UID(s), or inline time series) ───
+        p_max_raw = get(comp_fields, "p_max", 0.0)
+        p_max_mw  = 0.0
+        p_max_ts  = nothing
+
+        # TODO: Ideally, we want to represent individual units (based on the distributed bus factor)
+        # in RA analysis (because it matters). For now, sum all time_series_uid associated with a
+        # generator to leverage HDF5 time series without restructuring JSON or PSY construction logic.
+        if p_max_raw isa AbstractDict
+            raw_vals = get(p_max_raw, "values", nothing)
+
+            if haskey(p_max_raw, "time_series_uid") && !isnothing(available_uids)
+                uid = p_max_raw["time_series_uid"]
+                if uid isa Vector
+                    @info "Generator \"$gen_name\" has multiple time series UIDs. Attaching and summing matching HDF5 series."
+                    for (individual_uid, individual_sf) in zip(uid, p_max_raw["scale_factor"])
+                        if individual_uid in available_uids
+                            @info "Attaching HDF5 time series to generator \"$gen_name\" based on matching UID: $individual_uid."
+                            ts_values = get_chunk(ds_uid, ds_values, individual_uid)
+                            sf_val    = Float64(individual_sf)
+                            p_max_mw += sf_val
+                            scaled_ts = ts_values .* sf_val
+                            p_max_ts  = isnothing(p_max_ts) ?
+                                Dict("values" => scaled_ts) :
+                                Dict("values" => (p_max_ts["values"] .+ scaled_ts))
+                        else
+                            @warn "Generator \"$gen_name\" has a time series UID ($individual_uid) that doesn't match the HDF5 dataset UID. Skipping."
+                        end
+                    end
+                else
+                    if uid in available_uids
+                        @info "Attaching HDF5 time series to generator \"$gen_name\" based on matching UID."
+                        sf_val   = Float64(p_max_raw["scale_factor"])
+                        p_max_ts = Dict("values" => get_chunk(ds_uid, ds_values, uid) .* sf_val)
+                        p_max_mw = (sf_val == 1.0 && haskey(p_max_raw, "reference_value")) ?
+                            Float64(p_max_raw["reference_value"]) :
+                            maximum(p_max_ts["values"])
+                    else
+                        @warn "Generator \"$gen_name\" has a time series UID ($uid) that doesn't match the HDF5 dataset UID."
+                    end
+                end
+
+            elseif !isnothing(raw_vals) && !isempty(raw_vals)
+                p_max_vals = Float64.(raw_vals)
+                p_max_mw   = maximum(p_max_vals)
+                n_vals     = length(p_max_vals)
+
+                if n_vals == num_ts
+                    p_max_ts = Dict("values" => p_max_vals)
+                elseif n_vals > 0 && n_vals < num_ts && n_vals % 12 == 0 && model_type == "HY"
+                    @info "Generator \"$gen_name\" has monthly hydro p_max values (len=$n_vals) with no time_series_uid. Expanding across timestamps."
+                    p_max_ts = Dict("values" => _fill_monthly_timeseries(p_max_raw, ts))
+                elseif haskey(p_max_raw, "times") || haskey(p_max_raw, "time_keys") || (n_vals % 12 == 0 && n_vals < num_ts)
+                    @info "Generator \"$gen_name\" ($model_type) has timestamped/seasonal p_max derates (len=$n_vals). Expanding across timestamps."
+                    p_max_ts = Dict("values" => _fill_timestamped_timeseries(p_max_raw, ts; default_val = p_max_mw))
+                else
+                    @warn "Generator \"$gen_name\" ($model_type) has $(n_vals) p_max values without matching timestamps. Keeping raw dict."
+                    p_max_ts = p_max_raw
+                end
+
+            else
+                # No HDF5 loaded AND no inline "values" array: extract static capacity from scale_factor or reference_value
+                sf  = get(p_max_raw, "scale_factor", nothing)
+                ref = get(p_max_raw, "reference_value", nothing)
+                if !isnothing(sf)
+                    p_max_mw = sf isa AbstractVector ? sum(Float64.(sf)) : Float64(sf)
+                elseif !isnothing(ref)
+                    p_max_mw = Float64(ref)
+                end
+                @warn "Generator \"$gen_name\" references external time series or has null values, and no HDF5 dataset is loaded. Setting static p_max_mw = $p_max_mw with no time series."
+            end
+        else
+            p_max_mw = Float64(something(p_max_raw, 0.0))
+        end
+
+        # ── 3. Combine in_service_ts with p_max (scalar or time series) ──────────
+        if !isnothing(in_service_ts)
+            if !isnothing(p_max_ts) && haskey(p_max_ts, "values")
+                combined_vals = Float64.(p_max_ts["values"]) .* in_service_ts
+                p_max_ts = Dict("values" => combined_vals)
+                p_max_mw = max(p_max_mw, maximum(combined_vals))
+            else
+                p_max_ts = Dict("values" => p_max_mw .* in_service_ts)
+            end
+        end
+
+        gen_ts_flag |= !isnothing(p_max_ts)
+
+        # ── 4. Parse p_min ───────────────────────────────────────────────────────
+        p_min_raw = get(comp_fields, "p_min", 0.0)
+        if p_min_raw isa AbstractDict
+            p_min_vals = get(p_min_raw, "values", nothing)
+            p_min_mw = (!isnothing(p_min_vals) && !isempty(p_min_vals)) ? maximum(Float64.(p_min_vals)) : 0.0
+        else
+            p_min_mw = Float64(something(p_min_raw, 0.0))
+        end
+
+        # ── bus, area, zone ──────────────────────────────────────────────────────
+        bus_raw  = get(comp_fields, "bus", nothing)
+        bus_name = _resolve_bus(bus_raw)
+
+        area_name = let a = get(comp_fields, "area", nothing)
+            if !isnothing(a)
+                string(a)
+            else
+                found = nothing
+                if !isnothing(bus_name)
+                    for (area, buses) in area_bus_mapping
+                        if bus_name in buses; found = area; break; end
+                    end
+                end
+                found
+            end
+        end
+
+        zone_name = let z = get(comp_fields, "zone", nothing)
+            if !isnothing(z)
+                string(z)
+            else
+                found = nothing
+                if !isnothing(bus_name)
+                    for (zone, buses) in zone_bus_mapping
+                        if bus_name in buses; found = zone; break; end
+                    end
+                end
+                found
+            end
+        end
+
+        # ── startup / shutdown ───────────────────────────────────────────────────
+        su_data = _parse_startup(comp_fields)
+
+        # ── heat rate curve ──────────────────────────────────────────────────────
+        hr_points = _parse_heat_rate_points(comp_fields, p_max_mw)
+
+        fuel_cost = Float64(get(comp_fields, "fuel_cost", 0.0))
+
+        # ── EIA Mapping ──────────────────────────────────────────────────────────
+        eia_mapping = get(comp_fields, "eia", nothing)
+
+        comp_ext = Dict{String, Any}()
+        comp_ext["model_type"] = model_type
+        if (eia_mapping !== nothing && eia_mapping isa AbstractDict)
+            if (haskey(eia_mapping, "data_type") && (eia_mapping["data_type"] == "multiple_eia"))
+                comp_ext["plant_id"] = get.(eia_mapping["values"], "plantid", 99999)
+                comp_ext["gen_id"] = get.(eia_mapping["values"], "genid", "None")
+            else
+                comp_ext["plant_id"] = Int(get(eia_mapping, "plantid", 99999))
+                comp_ext["gen_id"] = get(eia_mapping, "genid", "None")
+            end
+        end
+
+        (
+            name                    = gen_name,
+            bus_name                = bus_name,
+            fuel                    = string(get(comp_fields, "fuel", "OTHER")),
+            fuel_code               = string(get(comp_fields, "fuel_code", "")),
+            unit_type               = string(get(comp_fields, "unit_type", "THERMAL")),
+            model_type              = model_type,
+            p_max_mw                = p_max_mw,
+            p_min_mw                = p_min_mw,
+            p_max_ts                = p_max_ts,
+            ramp_up_mw_per_hr       = Float64(get(comp_fields, "ramp_up_60min",   get(comp_fields, "ramp_agc", p_max_mw))),
+            ramp_down_mw_per_hr     = Float64(get(comp_fields, "ramp_down_60min", get(comp_fields, "ramp_agc", p_max_mw))),
+            min_up_time_h           = Float64(get(comp_fields, "min_up_time",   0.0)),
+            min_down_time_h         = Float64(get(comp_fields, "min_down_time", 0.0)),
+            startup_cold_heat_mmbtu = su_data.cold_heat,
+            startup_warm_heat_mmbtu = su_data.warm_heat,
+            startup_hot_heat_mmbtu  = su_data.hot_heat,
+            startup_cold_time_h     = su_data.cold_time,
+            startup_warm_time_h     = su_data.warm_time,
+            startup_hot_time_h      = su_data.hot_time,
+            non_fuel_startup_cost   = Float64(get(comp_fields, "non_fuel_startup_cost", 0.0)),
+            shutdown_cost           = Float64(get(comp_fields, "shutdown_cost", 0.0)),
+            fuel_cost_per_mmbtu     = fuel_cost,
+            heat_rate_io            = hr_points,
+            mbase_mva               = Float64(get(comp_fields, "mbase", base_MVA)),
+            pg_mw                   = Float64(get(comp_fields, "pg", 0.0)),
+            qg_mvar                 = Float64(get(comp_fields, "qg", 0.0)),
+            initial_status          = Bool(abs(get(comp_fields, "initial_status", 0)) > 0),
+            in_service              = in_service_val,
+            area_name               = area_name,
+            zone_name               = zone_name,
+            generator_type          = string(get(comp_fields, "generator_type", get(comp_fields, "unit_type", "thermal"))),
+            comp_ext                = comp_ext
+        )
+    end
+
+    @info "Successfully parsed generators in the JSON."
+    return generators, gen_ts_flag
+end
 #####################################################################################
 # Parse EGRET Storage elements → Vector of NamedTuples
 #####################################################################################

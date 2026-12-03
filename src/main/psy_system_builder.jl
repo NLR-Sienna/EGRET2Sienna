@@ -511,7 +511,7 @@ function _attach_gen_timeseries!(sys::PSY.System, generators,
     for gen in generators
         gen.p_max_ts === nothing && continue
         psy_type = _gen_psy_type(gen)
-        psy_type in ("HydroDispatch", "RenewableDispatch", "RenewableNonDispatch") || continue
+        psy_type in ("HydroDispatch", "RenewableDispatch", "RenewableNonDispatch", "ThermalStandard") || continue
 
         component = PSY.get_component(PSY.Generator, sys, gen.name)
         isnothing(component) && continue
