@@ -523,6 +523,14 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
             end
         end
 
+        # in_service handling - Some of them have a time series now
+        raw_in_service = get(comp_fields, "in_service", true)
+        in_service_val = if raw_in_service isa AbstractDict
+            !isempty(get(raw_in_service, "values", []))
+        else
+            Bool(raw_in_service)
+        end
+
         (
             name             = gen_name,
             bus_name         = bus_name,
@@ -551,7 +559,7 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
             pg_mw            = Float64(get(comp_fields, "pg", 0.0)),
             qg_mvar          = Float64(get(comp_fields, "qg", 0.0)),
             initial_status   = Bool(abs(get(comp_fields, "initial_status", 0)) > 0),
-            in_service        = Bool(get(comp_fields, "in_service", true)),
+            in_service        = in_service_val,
             area_name        = area_name,
             zone_name        = zone_name,
             generator_type   = string(get(comp_fields, "generator_type", get(comp_fields, "unit_type", "thermal"))),
