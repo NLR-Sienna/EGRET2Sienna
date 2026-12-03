@@ -551,8 +551,9 @@ function _attach_stor_timeseries!(sys::PSY.System, storages,
                                   timestamps::Vector{Dates.DateTime})
     for gen in storages
         gen.p_max_ts === nothing && continue
-        psy_type = _gen_psy_type(gen)
-        psy_type == "EnergyReservoirStorage" || continue
+        # Bypass this test for now, all storage units are EnergyReservoirStorage, but in the future we may have other types.
+        #psy_type = _gen_psy_type(gen)
+        #psy_type == "EnergyReservoirStorage" || continue
 
         component = PSY.get_component(PSY.Storage, sys, gen.name)
         isnothing(component) && continue
