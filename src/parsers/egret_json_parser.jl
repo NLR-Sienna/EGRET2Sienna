@@ -134,12 +134,19 @@ function _fill_timestamped_timeseries(
     pre_first_default::Bool = false
 )
     vals = Float64.(get(ts_dict, "values", Float64[]))
-    raw_times = get(ts_dict, "times", get(ts_dict, "time_keys", nothing))
+
+    raw_times = nothing
+    for key in ("timestamps", "times", "time_keys", "dt")
+        if haskey(ts_dict, key) && !isnothing(ts_dict[key])
+            raw_times = ts_dict[key]
+            break
+        end
+    end
 
     isempty(vals) && return fill(default_val, length(ts))
     length(vals) == length(ts) && return vals
 
-    # Piecewise-constant step interpolation when explicit breakpoint timestamps are provided
+    # Piecewise-constant step interpolation ("persistent_time_series")
     if !isnothing(raw_times) && length(raw_times) == length(vals)
         dts = _to_datetime.(ts)
         bp_dts = _to_datetime.(raw_times)
@@ -662,11 +669,12 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
     gen_ts_flag = false
     num_ts = length(ts)
     available_uids = isnothing(ds_uid) ? nothing : ds_uid[:]
+    ts_keys = ("timestamps", "times", "time_keys", "dt")
 
     generators = map(collect(pairs(components))) do (gen_name, comp_fields)
         model_type = string(get(comp_fields, "model_type", ""))
 
-        # ── 1. Parse in_service (scalar Bool or time series) ─────────────────────
+        # ── 1. Parse in_service (scalar Bool or persistent/monthly time series) ──
         raw_in_service = get(comp_fields, "in_service", true)
         in_service_ts  = nothing
 
@@ -676,7 +684,7 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
                 ins_dict_num = Dict{String, Any}(
                     "values" => Float64.(Bool.(raw_ins_vals))
                 )
-                for tk in ("times", "time_keys")
+                for tk in ts_keys
                     haskey(raw_in_service, tk) && (ins_dict_num[tk] = raw_in_service[tk])
                 end
                 in_service_ts  = _fill_timestamped_timeseries(ins_dict_num, ts; default_val = 1.0)
@@ -702,10 +710,10 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
             if haskey(p_max_raw, "time_series_uid") && !isnothing(available_uids)
                 uid = p_max_raw["time_series_uid"]
                 if uid isa Vector
-                    @info "Generator \"$gen_name\" has multiple time series UIDs. Attaching and summing matching HDF5 series."
+                    @info "Generator \"$gen_name\" has multiple time series UIDs. Attempting to attach time series data from HDF5 based on matching UIDs and summing values if multiple matches are found."
                     for (individual_uid, individual_sf) in zip(uid, p_max_raw["scale_factor"])
                         if individual_uid in available_uids
-                            @info "Attaching HDF5 time series to generator \"$gen_name\" based on matching UID: $individual_uid."
+                            @info "Attaching time series data from HDF5 to generator \"$gen_name\" based on matching UID: $individual_uid."
                             ts_values = get_chunk(ds_uid, ds_values, individual_uid)
                             sf_val    = Float64(individual_sf)
                             p_max_mw += sf_val
@@ -714,35 +722,38 @@ function _parse_generators(components::DICT, bus_name_to_id::Dict,
                                 Dict("values" => scaled_ts) :
                                 Dict("values" => (p_max_ts["values"] .+ scaled_ts))
                         else
-                            @warn "Generator \"$gen_name\" has a time series UID ($individual_uid) that doesn't match the HDF5 dataset UID. Skipping."
+                            @warn "Generator \"$gen_name\" has a time series UID ($individual_uid) that doesn't match the HDF5 dataset UID. This UID will be skipped for time series attachment."
                         end
                     end
                 else
                     if uid in available_uids
-                        @info "Attaching HDF5 time series to generator \"$gen_name\" based on matching UID."
+                        @info "Attaching time series data from HDF5 to generator \"$gen_name\" based on matching UID."
                         sf_val   = Float64(p_max_raw["scale_factor"])
                         p_max_ts = Dict("values" => get_chunk(ds_uid, ds_values, uid) .* sf_val)
                         p_max_mw = (sf_val == 1.0 && haskey(p_max_raw, "reference_value")) ?
                             Float64(p_max_raw["reference_value"]) :
                             maximum(p_max_ts["values"])
                     else
-                        @warn "Generator \"$gen_name\" has a time series UID ($uid) that doesn't match the HDF5 dataset UID."
+                        @warn "Generator \"$gen_name\" has a time series UID that doesn't match the HDF5 dataset UID. Building time series data for this generator using values."
                     end
                 end
 
             elseif !isnothing(raw_vals) && !isempty(raw_vals)
                 p_max_vals = Float64.(raw_vals)
-                p_max_mw   = maximum(p_max_vals)
+                p_max_mw   = haskey(p_max_raw, "reference_value") && !isnothing(p_max_raw["reference_value"]) ?
+                    max(Float64(p_max_raw["reference_value"]), maximum(p_max_vals)) :
+                    maximum(p_max_vals)
                 n_vals     = length(p_max_vals)
+                has_explicit_ts = any(k -> haskey(p_max_raw, k) && !isnothing(p_max_raw[k]), ts_keys)
 
                 if n_vals == num_ts
                     p_max_ts = Dict("values" => p_max_vals)
-                elseif n_vals > 0 && n_vals < num_ts && n_vals % 12 == 0 && model_type == "HY"
-                    @info "Generator \"$gen_name\" has monthly hydro p_max values (len=$n_vals) with no time_series_uid. Expanding across timestamps."
-                    p_max_ts = Dict("values" => _fill_monthly_timeseries(p_max_raw, ts))
-                elseif haskey(p_max_raw, "times") || haskey(p_max_raw, "time_keys") || (n_vals % 12 == 0 && n_vals < num_ts)
-                    @info "Generator \"$gen_name\" ($model_type) has timestamped/seasonal p_max derates (len=$n_vals). Expanding across timestamps."
+                elseif has_explicit_ts
+                    @info "Generator \"$gen_name\" ($model_type) has persistent/timestamped p_max values (len=$n_vals). Expanding across timestamps."
                     p_max_ts = Dict("values" => _fill_timestamped_timeseries(p_max_raw, ts; default_val = p_max_mw))
+                elseif n_vals > 0 && n_vals < num_ts && n_vals % 12 == 0 && model_type == "HY"
+                    @info "Generator \"$gen_name\" has monthly hydro p_max values (len=$n_vals) with no timestamps. Expanding across timestamps."
+                    p_max_ts = Dict("values" => _fill_monthly_timeseries(p_max_raw, ts))
                 else
                     @warn "Generator \"$gen_name\" ($model_type) has $(n_vals) p_max values without matching timestamps. Keeping raw dict."
                     p_max_ts = p_max_raw
@@ -933,25 +944,30 @@ function _parse_storages(components::DICT, bus_name_to_id::Dict,
             end
         end
 
+        _scalar_float(val, default::Float64; agg = maximum) =
+        val isa AbstractDict ? (isempty(get(val, "values", [])) ? default : Float64(agg(val["values"]))) : Float64(val)
+        raw_in_service = get(comp_fields, "in_service", true)
+        in_service_val = raw_in_service isa AbstractDict ? !isempty(get(raw_in_service, "values", [])) : Bool(raw_in_service)
+
         (
-            name             = stor_name,
-            bus_name         = bus_name,
-            model_type       = string(get(comp_fields, "model_type", "BA")), 
-            max_discharge_mw   = Float64(get(comp_fields, "max_discharge_rate", 0.0)),  
-            min_discharge_mw   = Float64(get(comp_fields, "min_discharge_rate", 0.0)),
-            max_charge_mw      = Float64(get(comp_fields, "max_charge_rate", 0.0)),
-            min_charge_mw     = Float64(get(comp_fields, "min_charge_rate", 0.0)),
-            energy_cap        = Float64(get(comp_fields, "energy_capacity", 0.0)), 
-            initial_SoC       = Float64(get(comp_fields, "initial_state_of_charge", 0.0)),    
-            min_SoC            = Float64(get(comp_fields, "minimum_state_of_charge", 0.0)),
-            charge_efficiency  = Float64(get(comp_fields, "charge_efficiency", 1.0)),
-            discharge_efficiency = Float64(get(comp_fields, "discharge_efficiency", 1.0)),
+            name                 = stor_name,
+            bus_name             = bus_name,
+            model_type           = string(get(comp_fields, "model_type", "BA")),
+            max_discharge_mw     = _scalar_float(get(comp_fields, "max_discharge_rate", 0.0), 0.0; agg = maximum),
+            min_discharge_mw     = _scalar_float(get(comp_fields, "min_discharge_rate", 0.0), 0.0; agg = minimum),
+            max_charge_mw        = _scalar_float(get(comp_fields, "max_charge_rate", 0.0), 0.0; agg = maximum),
+            min_charge_mw        = _scalar_float(get(comp_fields, "min_charge_rate", 0.0), 0.0; agg = minimum),
+            energy_cap           = _scalar_float(get(comp_fields, "energy_capacity", 0.0), 0.0; agg = maximum),
+            initial_SoC          = _scalar_float(get(comp_fields, "initial_state_of_charge", 0.0), 0.0; agg = first),
+            min_SoC              = _scalar_float(get(comp_fields, "minimum_state_of_charge", 0.0), 0.0; agg = minimum),
+            charge_efficiency    = _scalar_float(get(comp_fields, "charge_efficiency", 1.0), 1.0; agg = first),
+            discharge_efficiency = _scalar_float(get(comp_fields, "discharge_efficiency", 1.0), 1.0; agg = first),
             id                   = string(get(comp_fields, "model_type", "")),
-            mbase_mva        = Float64(get(comp_fields, "mbase", base_MVA)),
-            in_service       = Bool(get(comp_fields, "in_service", true)),
-            area_name        = area_name,
-            zone_name        = zone_name,
-            comp_ext        = comp_ext
+            mbase_mva            = _scalar_float(get(comp_fields, "mbase", base_MVA), Float64(base_MVA); agg = first),
+            in_service           = in_service_val,
+            area_name            = area_name,
+            zone_name            = zone_name,
+            comp_ext             = comp_ext
         )
     end
     @info "Successfully parsed storages in the JSON."
